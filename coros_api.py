@@ -583,12 +583,65 @@ async def fetch_activity_detail(auth: StoredAuth, activity_id: str, sport_type: 
 # IntensityType values: 1=weight, 2=HR, 3=pace, 4=speed, 5=none, 6=power, 7=cadence
 
 WORKOUT_SPORT_NAMES: dict[int, str] = {
+    1: "Running",
     2: "Indoor Cycling",
     4: "Strength",
-    100: "Running",
+    100: "Running (legacy)",
     200: "Road Bike",
     201: "Indoor Cycling (alt)",
 }
+
+
+def _build_intensity_fields(intensity_type: int, intensity_low: int, intensity_high: int) -> dict:
+    """Encode intensity fields per type. Pace requires ×1000 multiplier + displayUnit.
+
+    intensity_type values: 1=weight, 2=HR, 3=pace, 4=speed, 5=none, 6=power, 7=cadence
+    """
+    if intensity_type == 3:  # pace — seconds/km × 1000 → milliseconds
+        return {
+            "intensityType": 3,
+            "intensityValue": intensity_low * 1000,
+            "intensityValueExtend": intensity_high * 1000,
+            "intensityDisplayUnit": "1",
+            "intensityMultiplier": 1000,
+            "intensityCustom": 0,
+            "intensityPercent": 0,
+            "intensityPercentExtend": 0,
+            "isIntensityPercent": False,
+            "hrType": 0,
+        }
+    elif intensity_type == 2:  # HR — BPM direct
+        return {
+            "intensityType": 2,
+            "intensityValue": intensity_low,
+            "intensityValueExtend": intensity_high,
+            "intensityDisplayUnit": 0,
+            "intensityMultiplier": 0,
+            "intensityCustom": 0,
+            "intensityPercent": 0,
+            "intensityPercentExtend": 0,
+            "isIntensityPercent": False,
+            "hrType": 3,
+        }
+    else:  # power and other types — preserve original behaviour for cycling
+        return {
+            "intensityType": intensity_type,
+            "intensityValue": intensity_low,
+            "intensityValueExtend": intensity_high,
+        }
+
+
+def _running_step_extras(sport_type: int) -> dict:
+    """Extra fields required by Coros for running workout steps."""
+    if sport_type == 1:
+        return {
+            "exerciseType": 1,
+            "equipment": [1],
+            "subType": 0,
+            "targetDisplayUnit": 0,
+            "part": [0],
+        }
+    return {"exerciseType": 2}
 
 
 def _parse_workout(item: dict) -> dict:
@@ -695,38 +748,37 @@ async def create_workout(
             for j, sub in enumerate(sub_steps):
                 ex_id += 1
                 sub_duration = int(sub["duration_minutes"] * 60)
-                exercises.append({
+                sub_low = sub.get("intensity_low", sub.get("power_low_w", 0))
+                sub_high = sub.get("intensity_high", sub.get("power_high_w", 0))
+                sub_step_payload = {
                     "id": ex_id,
                     "name": sub["name"],
-                    "exerciseType": 2,
                     "sportType": sport_type,
-                    "intensityType": intensity_type,
-                    "intensityValue": sub.get("intensity_low", sub.get("power_low_w", 0)),
-                    "intensityValueExtend": sub.get("intensity_high", sub.get("power_high_w", 0)),
                     "targetType": 2,
                     "targetValue": sub_duration,
                     "sets": 1,
                     "sortNo": group_sort + 65536 * (j + 1),
                     "restType": 3,
                     "restValue": 0,
-                    "groupId": str(group_id),
+                    "groupId": group_id if sport_type == 1 else str(group_id),
                     "isGroup": False,
                     "originId": "0",
-                })
+                }
+                sub_step_payload.update(_running_step_extras(sport_type))
+                sub_step_payload.update(_build_intensity_fields(intensity_type, sub_low, sub_high))
+                exercises.append(sub_step_payload)
         else:
             # --- Plain step ---
             top_index += 1
             ex_id += 1
             duration_s = int(step["duration_minutes"] * 60)
             total_seconds += duration_s
-            exercises.append({
+            step_low = step.get("intensity_low", step.get("power_low_w", 0))
+            step_high = step.get("intensity_high", step.get("power_high_w", 0))
+            step_payload = {
                 "id": ex_id,
                 "name": step["name"],
-                "exerciseType": 2,
                 "sportType": sport_type,
-                "intensityType": intensity_type,
-                "intensityValue": step.get("intensity_low", step.get("power_low_w", 0)),
-                "intensityValueExtend": step.get("intensity_high", step.get("power_high_w", 0)),
                 "targetType": 2,
                 "targetValue": duration_s,
                 "sets": 1,
@@ -736,7 +788,10 @@ async def create_workout(
                 "groupId": "0",
                 "isGroup": False,
                 "originId": "0",
-            })
+            }
+            step_payload.update(_running_step_extras(sport_type))
+            step_payload.update(_build_intensity_fields(intensity_type, step_low, step_high))
+            exercises.append(step_payload)
 
     payload = {
         "name": name,
